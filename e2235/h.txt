@@ -147,7 +147,7 @@ line 146 of h
 line 147 of h
 line 148 of h
 line 149 of h
-line 150 of h
+line 150 of h (7.x.x, pair of 7.8.x)
 line 151 of h
 line 152 of h
 line 153 of h
