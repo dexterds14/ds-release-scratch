@@ -1,0 +1,6 @@
+S6 fixture: text that looks like conflict markers, so the scratch pr-checks marker step fails on any merge-up PR that carries it
+<<<<<<< ours
+left
+=======
+right
+>>>>>>> theirs
