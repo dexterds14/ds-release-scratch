@@ -12,7 +12,7 @@ line 11 of g1
 line 12 of g1
 line 13 of g1
 line 14 of g1
-line 15 of g1
+line 15 of g1 (7.x.x S2b)
 line 16 of g1
 line 17 of g1
 line 18 of g1
