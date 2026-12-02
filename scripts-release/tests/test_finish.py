@@ -131,7 +131,7 @@ class FinishCase(unittest.TestCase):
         return self.pr_head
 
     def view(self, number=1, **over):
-        doc = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': [],
+        doc = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': t.REQUIRED_GREEN,
                'reviews': [], 'commits': [{'authors': [{'login': 'resolver'}]}]}
         doc.update(over)
         write(os.path.join(self.fx.state, f'pr-{number}-review.json'), json.dumps(doc))
@@ -199,9 +199,13 @@ class FinishReviewTests(FinishCase):
         self.assertEqual(t.unallowed_writes(self.fx.gh_argv()), [])
 
 
-def push(login, kind='User', what='push'):
-    """One entry of the repository activity of a branch."""
-    return {'activity_type': what, 'actor': {'login': login, 'type': kind}}
+def push(login, kind='User', what='push', after=HEAD, at=None):
+    """One entry of the repository activity of a branch: the push that left it at after (by
+    default the unit cases' PR head), with the timestamp at when given."""
+    entry = {'activity_type': what, 'actor': {'login': login, 'type': kind}, 'after': after}
+    if at:
+        entry['timestamp'] = at
+    return entry
 
 
 def above(sha, author, committer=None, kind='User'):
@@ -216,7 +220,7 @@ def above(sha, author, committer=None, kind='User'):
 REQUIRED = ['pr-checks', 'another-check']
 GREEN = [{'name': n, 'conclusion': 'SUCCESS'} for n in REQUIRED]
 SHIPPED_GREEN = GREEN[:1]
-BOT_PUSH = [push('ds-os-release-bot[bot]', 'Bot', 'branch_creation')]
+BOT_PUSH = [push('ds-os-release-bot[bot]', 'Bot', 'branch_creation', after=OLD)]   # the bot's commit, below the head
 
 
 class StrictTests(unittest.TestCase):
@@ -229,11 +233,11 @@ class StrictTests(unittest.TestCase):
                                                      activity=activity, commits=commits, notes=notes)
         return reasons, approvers, notes
 
-    def test_an_approval_on_the_head_by_someone_who_did_not_push(self):
+    def test_an_approval_on_the_head_by_someone_other_than_the_last_pusher(self):
         for strict in (False, True):
             with self.subTest(strict=strict):
                 self.assertEqual(self.check([review('alice')], strict)[:2], ([], ['alice']))
-        self.assertEqual(self.check([review('alice')], True)[2], ['push actors, from the repository activity: resolver'])
+        self.assertEqual(self.check([review('alice')], True)[2], ['last push, from the repository activity: resolver'])
 
     def test_a_stale_approval(self):
         # approved before the resolution was pushed (meta-dsensos #182)
@@ -242,7 +246,7 @@ class StrictTests(unittest.TestCase):
         reasons, approvers, _ = self.check(stale, True)
         self.assertEqual(approvers, [])
         self.assertIn(f'strict: alice approved {OLD[:7]}, not the PR head {HEAD[:7]}; an approval counts only for the commit it was given on', reasons)
-        self.assertIn(f'strict: no APPROVED review on the PR head {HEAD[:7]} by a person who did not push to the branch', reasons)
+        self.assertIn(f'strict: no APPROVED review on the PR head {HEAD[:7]} by a person other than the last pusher', reasons)
         # approving again on the head counts; one stale approval next to a good one does not block
         self.assertEqual(self.check(stale + [review('alice')], True)[:2], ([], ['alice']))
         reasons, approvers, notes = self.check(stale + [review('carol')], True)
@@ -250,46 +254,66 @@ class StrictTests(unittest.TestCase):
         # the stale one is still named, in the log
         self.assertIn(f'not counted, alice approved {OLD[:7]}, not the PR head {HEAD[:7]}; an approval counts only for the commit it was given on', notes)
 
-    def test_the_approver_pushed_the_resolution(self):
-        # alice pushed part of the resolution, bob pushed last: today only bob is "the pusher"
-        activity = BOT_PUSH + [push('alice'), push('bob')]
-        doc = dict(commits=[{'authors': [{'login': 'bob'}]}])
-        self.assertEqual(self.check([review('alice')], False, activity, **doc)[:2], ([], ['alice']))
-        reasons, approvers, _ = self.check([review('alice')], True, activity, **doc)
+    def test_the_last_pusher(self):
+        # alice pushed part of the resolution, bob pushed the head: bob is the last pusher (the
+        # push that left the branch at the head). Strict off reads the last commit's author
+        # instead (test_release_git's pr_check unit cases)
+        activity = BOT_PUSH + [push('alice', after=OLD), push('bob')]
+        self.assertEqual(self.check([review('alice')], True, activity)[:2], ([], ['alice']))
+        reasons, approvers, _ = self.check([review('bob')], True, activity)
         self.assertEqual(approvers, [])
-        self.assertIn('strict: alice approved but also pushed to the branch (the repository activity)', reasons)
-        # the resolver also clicked Approve (11 of 21 past PRs), and a second person approved the
-        # head: the second approval counts, the resolver's is a note and does not block
-        reasons, approvers, notes = self.check([review('alice'), review('carol')], True, activity, **doc)
+        self.assertIn('strict: bob approved but made the last push to the branch (the repository activity)', reasons)
+        self.assertIn(f'strict: no APPROVED review on the PR head {HEAD[:7]} by a person other than the last pusher', reasons)
+        # the last pusher also clicked Approve (11 of 21 past PRs), and a second person approved the
+        # head: the second approval counts, the last pusher's is a note and does not block
+        reasons, approvers, notes = self.check([review('bob'), review('carol')], True, activity)
         self.assertEqual((reasons, approvers), ([], ['carol']))
-        self.assertIn('not counted, alice approved but also pushed to the branch (the repository activity)', notes)
-        # a force push and creating the branch count as pushing; a pr_merge entry does not
+        self.assertIn('not counted, bob approved but made the last push to the branch (the repository activity)', notes)
+        # strict reads who pushed, not who wrote the commit: bob's commit pushed by alice is alice's push
+        self.assertEqual(self.check([review('bob')], True, BOT_PUSH + [push('alice')])[:2], ([], ['bob']))
+        # a force push and creating the branch are pushes; a pr_merge entry is not
         for what in ('force_push', 'branch_creation'):
             self.assertTrue(self.check([review('alice')], True, [push('alice', what=what)])[0], what)
         self.assertEqual(self.check([review('alice')], True, BOT_PUSH + [push('alice', what='pr_merge')])[0], [])
-        # the App aside: its pushes never name a person
-        self.assertEqual(self.check([review('alice')], True, BOT_PUSH)[2], ['push actors, from the repository activity: nobody but the bot'])
+        # the App's push names no person: when it left the branch at the head (a rule-resolved PR
+        # nobody pushed to), any person's approval on the head counts
+        reasons, approvers, notes = self.check([review('alice')], True, [push('ds-os-release-bot[bot]', 'Bot', 'branch_creation')])
+        self.assertEqual((reasons, approvers, notes), ([], ['alice'], ['last push, from the repository activity: the bot']))
+
+    def test_the_last_push_when_none_names_the_head(self):
+        # no push in the activity left the branch at the head (a page the API did not return):
+        # the newest push counts, by timestamp, else the first of the list (the API lists the
+        # newest first), and the note says so
+        older = push('alice', after=OLD, at='2026-11-24T10:00:00Z')
+        newer = push('bob', after='c' * 40, at='2026-11-24T11:00:00Z')
+        for activity in ([older, newer], [newer, older]):
+            reasons, approvers, notes = self.check([review('bob'), review('alice')], True, activity)
+            self.assertEqual((reasons, approvers), ([], ['alice']))
+            self.assertEqual(notes[0], f'last push, from the repository activity, its newest push (none names the head {HEAD[:7]}): bob')
+        self.assertEqual(self.check([review('alice')], True, [push('alice', after=OLD), push('bob', after='c' * 40)])[1], [])
+        # two pushes left it at the head (a force push back to it): the newer one
+        twice = [push('bob', at='2026-11-24T11:00:00Z'), push('alice', at='2026-11-24T10:00:00Z')]
+        self.assertEqual(self.check([review('alice')], True, twice)[1], ['alice'])
+        self.assertEqual(self.check([review('bob')], True, twice)[1], [])
 
     def test_the_fallback_when_the_activity_cannot_be_read(self):
-        resolver = [above('1' * 40, 'resolver')]
-        reasons, approvers, notes = self.check([review('alice')], True, None, resolver)
+        # the commits above the bot's: an earlier one by alice, the head by resolver
+        commits = [above('1' * 40, 'alice'), above(HEAD, 'resolver')]
+        reasons, approvers, notes = self.check([review('alice')], True, None, commits)
         self.assertEqual((reasons, approvers), ([], ['alice']))
-        self.assertEqual(notes, ["push actors, from the authors and committers of the commits above the bot's commit: resolver"])
-        # the author and the committer both count
-        for commits in ([above('1' * 40, 'alice', 'resolver')], [above('1' * 40, 'resolver', 'alice')]):
-            reasons, approvers, _ = self.check([review('alice')], True, None, commits)
+        self.assertEqual(notes, ['last push, from the author and committer of the head commit: resolver'])
+        # the head commit's author and committer both count
+        for head in (above(HEAD, 'alice', 'resolver'), above(HEAD, 'resolver', 'alice')):
+            reasons, approvers, _ = self.check([review('alice')], True, None, [head])
             self.assertEqual(approvers, [])
-            self.assertIn("strict: alice approved but also pushed to the branch (the authors and committers of the commits above the bot's commit)", reasons)
-        # a commit GitHub maps to no account: nothing shows who wrote it
-        reasons, _, _ = self.check([review('alice')], True, None, [above('2' * 40, None, 'resolver')])
-        self.assertIn(f'strict: commit {"2" * 7} (author a@x) maps to no GitHub account, so nothing shows the approver did not write it', reasons)
-        # nothing readable at all
-        reasons, _, _ = self.check([review('alice')], True, None, None)
-        self.assertTrue(any('neither the repository activity of the branch nor its commits could be read' in r for r in reasons))
-        # nobody pushed above the bot's commit (a PR the rule resolved)
-        self.assertEqual(self.check([review('alice')], True, None, [])[:2], ([], ['alice']))
-        # without strict none of this is read
-        self.assertEqual(self.check([review('alice')], False, None, [above('1' * 40, 'alice')])[:2], ([], ['alice']))
+            self.assertIn('strict: alice approved but made the last push to the branch (the author and committer of the head commit)', reasons)
+        # the head is the bot's own commit, so it is not in the list: no person pushed last
+        self.assertEqual(self.check([review('alice')], True, None, []),
+                         ([], ['alice'], ['last push, from the author and committer of the head commit: the bot']))
+        # a head commit GitHub maps to no account: nothing shows who pushed it. An earlier one is not read
+        reasons, _, _ = self.check([review('alice')], True, None, [above(HEAD, None, 'resolver')])
+        self.assertIn(f'strict: commit {HEAD[:7]} (author a@x) maps to no GitHub account, so nothing shows who made the last push', reasons)
+        self.assertEqual(self.check([review('alice')], True, None, [above('2' * 40, None), above(HEAD, 'resolver')])[0], [])
 
     def test_a_bot_only_approval(self):
         for strict in (False, True):
@@ -423,17 +447,21 @@ class StrictTests(unittest.TestCase):
         with self.assertRaises(release_git.Error):
             release_git.pr_check(view(headRefOid=None), [review('alice')], strict=True, activity=[])
 
-    def test_shipped_off(self):
-        self.assertIs(release_git.merge_up_config()['finish']['strict'], False)
+    def test_shipped_on(self):
+        # on since rollout step 2 (2026-11-24): every finish in these tests runs under it
+        self.assertIs(release_git.merge_up_config()['finish']['strict'], True)
 
 
 class FinishStrictTests(FinishCase):
-    """merge-up.sh --pr under merge_up.finish.strict. The same PR is first read by the shipped
-    scripts in a dry run (strict off: it would merge), then by a copy with strict on."""
+    """merge-up.sh --pr under merge_up.finish.strict. The same PR is first read by a copy of the
+    scripts with strict off in a dry run (it would merge), then by a copy with strict on. Both
+    are explicit, so the comparison holds whatever the shipped config says (on since rollout
+    step 2, 2026-11-24)."""
 
     def setUp(self):
         super().setUp()
         self.strict = self.fx.scripts_copy(merge_up={'finish.strict': True})
+        self.off = self.fx.scripts_copy(merge_up={'finish.strict': False})
 
     def activity(self, *entries):
         write(os.path.join(self.fx.state, 'activity.json'), json.dumps(BOT_PUSH + list(entries)))
@@ -442,7 +470,7 @@ class FinishStrictTests(FinishCase):
         write(os.path.join(self.fx.state, 'logins.json'), json.dumps({e.replace('_at_', '@'): v for e, v in emails.items()}))
 
     def off_would_merge(self):
-        r = self.finish(dry_run='true')
+        r = self.finish(dry_run='true', scripts=self.off)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('dry run: would gh pr merge 1', r.stdout)
         self.assertNotIn('strict finish:', r.stdout)
@@ -450,7 +478,7 @@ class FinishStrictTests(FinishCase):
         self.assertNotIn('/commits/', self.fx.gh_log())
 
     def off_refuses(self, why):
-        r = self.finish(dry_run='true')
+        r = self.finish(dry_run='true', scripts=self.off)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(why, r.stderr)
 
@@ -458,13 +486,13 @@ class FinishStrictTests(FinishCase):
         head = self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN)
         self.reviews(review('alice', commit=head))
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         self.off_would_merge()
         r = self.finish(scripts=self.strict)
         self.assert_merged(r)
         self.assertIn('finish.strict=true', r.stdout)
-        self.assertIn('strict finish:      push actors, from the repository activity: resolver', r.stdout)
-        self.assertIn(f'approved by alice on the head {head[:7]}, none of whom pushed to the branch; mergeable, '
+        self.assertIn('strict finish:      last push, from the repository activity: resolver', r.stdout)
+        self.assertIn(f'approved by alice on the head {head[:7]}, none of whom made the last push; mergeable, '
                       'required checks green (pr-checks)', r.stdout)
         self.assertIn(f'api --paginate -X GET repos/{REPO}/activity -f ref=refs/heads/{self.branch}', self.fx.gh_log())
 
@@ -478,7 +506,7 @@ class FinishStrictTests(FinishCase):
         newer = dict(cancelled, conclusion='SUCCESS', startedAt='2026-11-18T23:33:26Z', completedAt='2026-11-18T23:35:59Z')
         self.view(statusCheckRollup=[newer, cancelled])
         self.reviews(review('alice', commit=head))
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         self.off_would_merge()
         self.assert_merged(self.finish(scripts=self.strict))
 
@@ -486,7 +514,7 @@ class FinishStrictTests(FinishCase):
         self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN)
         self.reviews(review('alice', commit=self.bot_commit))   # given before the resolution was pushed
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         self.off_would_merge()
         self.assert_refused(self.finish(scripts=self.strict),
                             f'strict: alice approved {self.bot_commit[:7]}, not the PR head {self.pr_head[:7]}')
@@ -502,7 +530,7 @@ class FinishStrictTests(FinishCase):
         self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN)
         self.reviews(review('alice', commit=self.bot_commit))   # stale: only strict refuses it
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         count = os.path.join(self.fx.top, 'strict-reads')
         path = os.path.join(self.strict, 'release_git.py')
         with open(path) as f:
@@ -523,13 +551,15 @@ class FinishStrictTests(FinishCase):
         with open(count) as f:
             self.assertEqual(f.read(), 'read\n')
 
-    def test_the_approver_pushed_the_resolution(self):
+    def test_the_last_pusher_approved(self):
         head = self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN, commits=[{'authors': [{'login': 'bob'}]}])
+        self.reviews(review('bob', commit=head))
+        self.activity(push('alice', after=self.bot_commit), push('bob', after=head))
+        self.assert_refused(self.finish(scripts=self.strict), 'strict: bob approved but made the last push to the branch (the repository activity)')
+        # alice pushed earlier, not last: her approval of the head counts
         self.reviews(review('alice', commit=head))
-        self.activity(push('alice'), push('bob'))
-        self.off_would_merge()
-        self.assert_refused(self.finish(scripts=self.strict), 'strict: alice approved but also pushed to the branch (the repository activity)')
+        self.assert_merged(self.finish(scripts=self.strict))
 
     def test_a_second_approver_finishes_next_to_approvals_that_do_not_count(self):
         # the resolver approved their own resolution, someone approved an older commit, and a
@@ -537,23 +567,23 @@ class FinishStrictTests(FinishCase):
         head = self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN)
         self.reviews(review('resolver', commit=head), review('early', commit='0' * 40), review('alice', commit=head))
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         r = self.finish(scripts=self.strict)
         self.assert_merged(r)
-        self.assertIn('not counted, resolver approved but also pushed to the branch', r.stdout)
+        self.assertIn('not counted, resolver approved but made the last push to the branch', r.stdout)
         self.assertIn('not counted, early approved 0000000, not the PR head', r.stdout)
 
     def test_the_fallback_is_logged_and_finds_the_approver(self):
         head = self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN, commits=[{'authors': [{'login': 'bob'}]}])
         self.reviews(review('alice', commit=head))
-        # no activity.json: the stub answers 403. The resolver's commit (t@x) is alice's.
+        # no activity.json: the stub answers 403. The resolver's commit (t@x), the head, is alice's.
         self.logins(t_at_x=['alice', 'User'])
         self.off_would_merge()
         r = self.finish(scripts=self.strict)
-        self.assert_refused(r, "strict: alice approved but also pushed to the branch (the authors and committers of the commits above the bot's commit)")
+        self.assert_refused(r, 'strict: alice approved but made the last push to the branch (the author and committer of the head commit)')
         self.assertIn(f'strict finish:      the repository activity of {self.branch} could not be read (HTTP 403: Resource not accessible by integration); '
-                      "falling back to the authors and committers of the commits above the bot's commit", r.stdout)
+                      'falling back to the author and committer of the head commit', r.stdout)
         # only the resolver's commit was asked for: not the bot's merge, not the child's commits
         asked = [l.split('/commits/')[1] for l in self.fx.gh_log().splitlines() if l.startswith('api repos/') and '/commits/' in l]
         self.assertEqual(asked, [head])
@@ -565,12 +595,13 @@ class FinishStrictTests(FinishCase):
         self.logins(t_at_x=['resolver', 'User'])
         r = self.finish(scripts=self.strict)
         self.assert_merged(r)
-        self.assertIn("strict finish:      push actors, from the authors and committers of the commits above the bot's commit: resolver", r.stdout)
+        self.assertIn('strict finish:      last push, from the author and committer of the head commit: resolver', r.stdout)
 
     def test_the_fallback_refuses_a_commit_without_an_account(self):
         head = self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN)
         self.reviews(review('alice', commit=head))
+        self.logins()   # the resolver's commit email (t@x) maps to no account, unlike the stub's default
         self.assert_refused(self.finish(scripts=self.strict), f'strict: commit {head[:7]} (author t@x) maps to no GitHub account')
 
     def test_nothing_readable_refuses(self):
@@ -584,7 +615,7 @@ class FinishStrictTests(FinishCase):
         head = self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN)
         self.reviews(review('github-actions[bot]', kind='Bot', commit=head))
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         self.off_refuses('the approval by github-actions[bot] is a bot review and never counts')
         self.assert_refused(self.finish(scripts=self.strict), 'the approval by github-actions[bot] is a bot review and never counts')
 
@@ -592,7 +623,7 @@ class FinishStrictTests(FinishCase):
         head = self.resolved_pr()
         self.view(statusCheckRollup=SHIPPED_GREEN)
         self.reviews(review('ds-os-release-bot[bot]', kind='Bot', commit=head))
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         self.off_refuses('the approval by ds-os-release-bot[bot] is a bot review and never counts')
         self.assert_refused(self.finish(scripts=self.strict), 'the approval by ds-os-release-bot[bot] is a bot review and never counts')
 
@@ -600,7 +631,7 @@ class FinishStrictTests(FinishCase):
         head = self.resolved_pr()
         self.view(statusCheckRollup=[])
         self.reviews(review('alice', commit=head))
-        self.activity(push('resolver'))
+        self.activity(push('resolver', after=self.pr_head))
         self.off_would_merge()
         self.assert_refused(self.finish(scripts=self.strict), 'required check pr-checks: not reported on the head')
 
@@ -653,7 +684,7 @@ class AutoFinishTests(FinishCase):
         merged = [b for b in self.comments() if 'merge-up-auto-finish' in b]
         self.assertEqual(len(merged), 1)
         self.assertTrue(merged[0].startswith(f'Merged by release-merge-up, started by release-auto-finish.yml: alice approved {head[:7]} '
-                                             'after the last push to the branch without pushing to it'), merged[0])
+                                             'after the last push to the branch, which they did not make'), merged[0])
         self.assertTrue(merged[0].endswith(f'\n\n<!-- merge-up-auto-finish: merged head={head} -->'), merged[0])
         log = self.fx.gh_log()
         for call in (f'api repos/{REPO}/collaborators/alice/permission --jq .permission',
@@ -662,13 +693,15 @@ class AutoFinishTests(FinishCase):
         self.assertNotIn('--admin', log)
 
     def test_it_is_strict_whatever_the_config_says(self):
-        # shipped config: finish.strict false. An approval of an older commit finishes by hand, never automatically.
+        # finish.strict false (explicit: the shipped config has it on since rollout step 2). An approval
+        # of an older commit finishes by hand, never automatically.
+        off = self.fx.scripts_copy(merge_up={'finish.strict': False})
         self.ready_pr()
         self.reviews(stamped('alice', commit=self.bot_commit))
-        r = self.finish(dry_run='true')
+        r = self.finish(dry_run='true', scripts=off)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('dry run: would gh pr merge 1', r.stdout)
-        r = self.auto(dry_run='true')
+        r = self.auto(dry_run='true', scripts=off)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('finish.strict=false', r.stdout)   # the config line prints the config
         self.assertIn(f'auto-finish:        not ready: stale-approval: alice approved {self.bot_commit[:7]}, not the PR head', r.stdout)

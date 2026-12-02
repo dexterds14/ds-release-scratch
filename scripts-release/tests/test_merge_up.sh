@@ -198,24 +198,19 @@ check "${rc}" 1 "an unapproved PR is refused"
 contains "${log}" "::error::merge-up: PR ds/repo#1 is not ready to merge" "names the PR"
 contains "${log}" "release_git.py: pr-check: reviewDecision is None, not APPROVED" "with the reason"
 check "$(head_of "${BARE}" main)" "${PARENT_TIP}" "main untouched"
+# a ready PR: pr-checks (merge_up.finish.required_checks) green on the head, as a strict finish
+# (shipped on since rollout step 2, 2026-11-24) requires
 cat > "${STATE}/pr-1-review.json" <<'EOF'
-{"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "statusCheckRollup": [],
- "reviews": [{"author": {"login": "resolver"}, "state": "APPROVED"}],
- "commits": [{"authors": [{"login": "resolver"}]}]}
-EOF
-run_merge_up --child 1.x.x --pr 1
-check "${rc}" 1 "approved by the pusher only is refused"
-contains "${log}" "no APPROVED review by someone other than the last pusher \('resolver'\)" "with the reason"
-cat > "${STATE}/pr-1-review.json" <<'EOF'
-{"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "statusCheckRollup": [],
- "reviews": [{"author": {"login": "resolver"}, "state": "APPROVED"}, {"author": {"login": "alice"}, "state": "APPROVED"}],
+{"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "statusCheckRollup": [{"name": "pr-checks", "conclusion": "SUCCESS"}],
+ "reviews": [{"author": {"login": "alice"}, "state": "APPROVED"}],
  "commits": [{"authors": [{"login": "resolver"}]}]}
 EOF
 run_merge_up --child 1.x.x --pr 1
 check "${rc}" 1 "approved but the markers still in is refused"
 contains "${log}" "::error::merge-up: PR ds/repo#1 still has conflict markers in: foo.txt" "names the marked file"
 check "$(head_of "${BARE}" main)" "${PARENT_TIP}" "main untouched"
-# a human resolves on the PR branch: edit the marked file, commit, push (no merge of main needed)
+# a human resolves on the PR branch: edit the marked file, commit, push (no merge of main needed).
+# tgit commits as t@x, which the stub maps to the account resolver
 git -C "${REPO}" fetch -q origin
 git -C "${REPO}" checkout -q -B "${BRANCH}" "origin/${BRANCH}"
 printf 'both fixes\n' > "${REPO}/foo.txt"
@@ -223,6 +218,20 @@ tgit -C "${REPO}" add -A
 tgit -C "${REPO}" commit -q -m resolve
 git -C "${REPO}" push -q origin "${BRANCH}"
 PR_HEAD=$(git -C "${REPO}" rev-parse HEAD)
+cat > "${STATE}/pr-1-review.json" <<'EOF'
+{"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "statusCheckRollup": [{"name": "pr-checks", "conclusion": "SUCCESS"}],
+ "reviews": [{"author": {"login": "resolver"}, "state": "APPROVED"}],
+ "commits": [{"authors": [{"login": "resolver"}]}]}
+EOF
+run_merge_up --child 1.x.x --pr 1
+check "${rc}" 1 "approved by the pusher only is refused"
+contains "${log}" "strict: resolver approved but made the last push to the branch" "with the reason"
+check "$(head_of "${BARE}" main)" "${PARENT_TIP}" "main untouched"
+cat > "${STATE}/pr-1-review.json" <<'EOF'
+{"reviewDecision": "APPROVED", "mergeStateStatus": "CLEAN", "statusCheckRollup": [{"name": "pr-checks", "conclusion": "SUCCESS"}],
+ "reviews": [{"author": {"login": "resolver"}, "state": "APPROVED"}, {"author": {"login": "alice"}, "state": "APPROVED"}],
+ "commits": [{"authors": [{"login": "resolver"}]}]}
+EOF
 run_merge_up --child 1.x.x --pr 1 --dry-run
 check "${rc}" 0 "dry run of the finish exits 0"
 contains "${log}" "^finish PR:          ds/repo#1 \(head ${PR_HEAD}\)" "the plan names the PR"

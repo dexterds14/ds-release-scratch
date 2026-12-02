@@ -22,6 +22,13 @@ configured. Supported shapes, exactly the ones the scripts use:
                                                      known bot login a Bot) on the PR's head;
                                                      STATE/pr-<n>-rest-reviews.json is served
                                                      as it is when it exists
+  gh api -X GET repos/R/activity -f ref=...        the branch's repository activity, for a strict
+                                                     finish: STATE/activity.json as it is, a 403
+                                                     without it (the App token may not read it)
+  gh api repos/R/commits/SHA                        one commit with the account of its author and
+                                                     committer: STATE/logins.json maps an email to
+                                                     [login, type]; without it t@x (the fixture's
+                                                     person commits) is the account resolver
   gh run list --commit SHA ...                      green when SHA is in GH_STUB_GREEN
 
 A release is a JSON file STATE/releases/<owner_name>/<tag with / as _>.json:
@@ -154,6 +161,26 @@ def main(argv):
                                         'type': kind((rv.get('author') or {}).get('login'))},
                                'state': rv.get('state'), 'commit_id': doc['headRefOid']}
                               for rv in doc.get('reviews') or []]))
+            return 0
+        if method == 'GET' and re.fullmatch(r'repos/.+/activity', path):
+            p = os.path.join(STATE, 'activity.json')
+            if not os.path.exists(p):
+                print('HTTP 403: Resource not accessible by integration', file=sys.stderr)
+                return 1
+            print(open(p).read())
+            return 0
+        m = re.fullmatch(r'repos/(.+)/commits/([0-9a-f]{40})', path)
+        if method == 'GET' and m:
+            p = os.path.join(STATE, 'logins.json')
+            logins = json.load(open(p)) if os.path.exists(p) else {'t@x': ['resolver', 'User']}
+            out = git(m.group(1), 'show', '-s', '--format=%an%n%ae%n%cn%n%ce', m.group(2))
+            if out.returncode != 0:
+                print('gh: No commit found for SHA: %s (HTTP 422)' % m.group(2), file=sys.stderr)
+                return 1
+            an, ae, cn, ce = out.stdout.splitlines()[:4]
+            user = lambda email: {'login': logins[email][0], 'type': logins[email][1]} if email in logins else None
+            print(json.dumps({'sha': m.group(2), 'author': user(ae), 'committer': user(ce),
+                              'commit': {'author': {'name': an, 'email': ae}, 'committer': {'name': cn, 'email': ce}}}))
             return 0
         print('stub gh: unsupported api call: ' + ' '.join(argv), file=sys.stderr)
         return 1

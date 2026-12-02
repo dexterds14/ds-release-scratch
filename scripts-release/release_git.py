@@ -98,14 +98,16 @@
         an approval by github-actions, Copilot or any App never finishes a PR.
         Without it the view's reviews count, the known bot logins aside.
         --strict (merge_up.finish.strict; needs --reviews, and headRefOid in the
-        view): an approval counts only when its commit_id is the PR head; the
-        approver must not have pushed to the branch; and every check named in
-        --required a,b must be reported on the head and successful. Who pushed:
+        view): an approval counts only when its commit_id is the PR head and the
+        approver did not make the last push to the branch (as GitHub's "require
+        approval of the most recent push"); and every check named in --required
+        a,b must be reported on the head and successful. Who pushed last:
         --activity FILE, the repository activity of the branch (`gh api
-        --paginate repos/<repo>/activity?ref=refs/heads/<branch>`), bots aside.
-        When that could not be read (--activity absent), --commits FILE instead:
-        the REST commit objects of the commits above the bot's commit, of which
-        every author and committer counts as a pusher; the output says so.
+        --paginate repos/<repo>/activity?ref=refs/heads/<branch>`), the actor of
+        the push that left the branch at the head, bots aside. When that could
+        not be read (--activity absent), --commits FILE instead: the REST commit
+        objects of the commits above the bot's commit, of which the head
+        commit's author and committer count as the last pusher; the output says so.
         In both modes the check runs of the workflow "Merge-up review trigger"
         (release-merge-up-review.yml, ENG-2235) are not read: that run does
         nothing, and a cancelled or queued one must not block a finish. An
@@ -663,23 +665,40 @@ def rules_would_resolve_all(report, listed):
 PUSH_ACTIVITIES = ('push', 'force_push', 'branch_creation')
 
 
-def push_actors(activity=None, commits=None):
-    """(logins, how, unknown): the people who pushed to a PR branch.
+def last_pushers(head, activity=None, commits=None):
+    """(logins, how, unknown): who made the last push to a PR branch, the push that left it at
+    head. merge_up.finish.strict does not count their approval, as GitHub's "require approval
+    of the most recent push" (Dexter, 2026-11-24; it counted no one who had pushed at all).
 
-    activity: the repository activity of the branch. Every actor of a push, a
-    force push or the branch's creation, bots aside (the release App made the
-    branch). When it is None the fallback is commits, the REST commit objects
-    of the commits above the bot's commit: every author and committer with a
-    login, bots aside. A commit whose author or committer GitHub maps to no
-    account is returned in unknown, because nothing then shows who wrote it."""
+    activity: the repository activity of the branch. The push, force push or branch creation
+    whose `after` is head, the newest by timestamp when there are several. Without one, the
+    newest push of the list: by timestamp, else the first (the API lists the newest first),
+    and how says so. Its actor, unless that is a bot: the release App's push names no person,
+    so then every person's approval on the head counts. When activity is None the fallback is
+    commits, the REST commit objects of the commits above the bot's commit: the author and
+    committer of the head commit, bots aside, and nobody when the head is the bot's own commit
+    (it is not in the list). A head commit whose author or committer GitHub maps to no account
+    is returned in unknown, because nothing then shows who pushed it."""
     logins, unknown = set(), []
     if activity is not None:
-        for a in activity:
-            actor = a.get('actor') or {}
-            if a.get('activity_type') in PUSH_ACTIVITIES and actor.get('login') and actor.get('type') != 'Bot':
+        pushes = [a for a in activity if a.get('activity_type') in PUSH_ACTIVITIES]
+        at_head = [a for a in pushes if a.get('after') == head]
+        candidates = at_head or pushes
+        how = 'the repository activity'
+        if candidates:
+            if any(a.get('timestamp') for a in candidates):
+                last = max(candidates, key=lambda a: a.get('timestamp') or '')
+            else:
+                last = candidates[0]
+            if not at_head:
+                how += f', its newest push (none names the head {head[:7]})'
+            actor = last.get('actor') or {}
+            if actor.get('login') and actor.get('type') != 'Bot':
                 logins.add(actor['login'])
-        return logins, 'the repository activity', unknown
+        return logins, how, unknown
     for c in commits or []:
+        if c.get('sha') != head:
+            continue
         for role in ('author', 'committer'):
             user = c.get(role) or {}
             if user.get('login'):
@@ -688,7 +707,7 @@ def push_actors(activity=None, commits=None):
             else:
                 ident = ((c.get('commit') or {}).get(role) or {})
                 unknown.append(f'{(c.get("sha") or "?")[:7]} ({role} {ident.get("email") or ident.get("name") or "unknown"})')
-    return logins, 'the authors and committers of the commits above the bot\'s commit', unknown
+    return logins, 'the author and committer of the head commit', unknown
 
 
 def required_checks(doc, required):
@@ -744,8 +763,8 @@ def pr_check(doc, reviews=None, strict=False, required=(), activity=None, commit
     by its login (is_bot_login). reviews a list: the REST reviews, where the
     account type says who is a person (what merge-up.sh passes).
     strict (merge_up.finish.strict, with the REST reviews): the approval must
-    be on the PR head, the approver must not have pushed to the branch
-    (push_actors) and every required check must be green on the head. notes,
+    be on the PR head, the approver must not have made the last push to the
+    branch (last_pushers) and every required check must be green on the head. notes,
     a list, receives what the strict checks went by, for the log. The check
     runs of the merge-up review trigger are not read, in either mode
     (without_review_trigger), and an UNSTABLE merge state that only they
@@ -790,17 +809,17 @@ def pr_check(doc, reviews=None, strict=False, required=(), activity=None, commit
             head = doc.get('headRefOid')
             if not head:
                 raise Error('pr-check: strict needs headRefOid in the view')
-            pushers, how, unknown = push_actors(activity, commits)
+            pushers, how, unknown = last_pushers(head, activity, commits)
             if activity is None and commits is None:
                 reasons.append('strict: neither the repository activity of the branch nor its commits could be read, '
-                               'so nothing shows who pushed to it')
+                               'so nothing shows who made the last push to it')
             if notes is not None:
-                notes.append(f'push actors, from {how}: {", ".join(sorted(pushers)) or "nobody but the bot"}')
+                notes.append(f'last push, from {how}: {", ".join(sorted(pushers)) or "the bot"}')
             for who in unknown:
-                reasons.append(f'strict: commit {who} maps to no GitHub account, so nothing shows the approver did not write it')
+                reasons.append(f'strict: commit {who} maps to no GitHub account, so nothing shows who made the last push')
             # One approval that counts is enough: strict binds the review that is counted,
-            # not every review on the PR. An approval that does not count (stale, or by a
-            # pusher) is a reason only when no other approval does; next to one that
+            # not every review on the PR. An approval that does not count (stale, or by the
+            # last pusher) is a reason only when no other approval does; next to one that
             # counts it is a note in the log.
             approvers, not_counted = [], []
             for login in sorted(approved):
@@ -809,12 +828,12 @@ def pr_check(doc, reviews=None, strict=False, required=(), activity=None, commit
                     not_counted.append(f'strict: {login} approved {(on or "an unknown commit")[:7]}, not the PR head {head[:7]}; '
                                        'an approval counts only for the commit it was given on')
                 elif login in pushers:
-                    not_counted.append(f'strict: {login} approved but also pushed to the branch ({how})')
+                    not_counted.append(f'strict: {login} approved but made the last push to the branch ({how})')
                 else:
                     approvers.append(login)
             if not approvers:
                 reasons.extend(not_counted)
-                reasons.append(f'strict: no APPROVED review on the PR head {head[:7]} by a person who did not push to the branch{bot_note}')
+                reasons.append(f'strict: no APPROVED review on the PR head {head[:7]} by a person other than the last pusher{bot_note}')
             elif notes is not None:
                 notes.extend(f'not counted, {why[len("strict: "):]}' for why in not_counted)
             reasons.extend(required_checks(doc, required))
@@ -1264,7 +1283,7 @@ def main(argv=None):
             if reasons:
                 return 1
             if args.strict:
-                print(f'approved by {", ".join(approvers)} on the head {doc["headRefOid"][:7]}, none of whom pushed to the branch; mergeable, '
+                print(f'approved by {", ".join(approvers)} on the head {doc["headRefOid"][:7]}, none of whom made the last push; mergeable, '
                       f'required checks green ({", ".join(required) or "none configured"})')
             else:
                 print(f'approved by {", ".join(approvers)} (last pusher {pusher}), mergeable, checks green')

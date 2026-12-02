@@ -91,7 +91,7 @@ class ReadyTests(ReadyCase):
     def test_the_ready_pr(self):
         status, reasons, counted, notes = self.ready()
         self.assertEqual((status, reasons, counted), ('ready', [], ['alice']))
-        self.assertEqual(notes, ['push actors, from the repository activity: resolver'])
+        self.assertEqual(notes, ['last push, from the repository activity, its newest push (none names the head aaaaaaa): resolver'])
 
     def test_merged_and_closed(self):
         self.assertEqual(self.codes(view(state='MERGED')), ('not-ready', ['merged']))
@@ -227,11 +227,21 @@ class ReadyTests(ReadyCase):
         self.assertEqual(self.codes(view(mergeStateStatus='UNKNOWN'), reviews=[])[0], 'not-ready')
 
     def test_merge_state_trigger_is_retry(self):
-        for run_ in (dict(TRIGGER, status='QUEUED', conclusion=''), dict(TRIGGER, status='IN_PROGRESS', conclusion=''),
-                     # one sample of the scratch repo listed a queued job without its workflow yet
-                     {'__typename': 'CheckRun', 'name': 'review', 'workflowName': '', 'status': 'QUEUED', 'conclusion': ''}):
-            with self.subTest(run=run_):
-                self.assert_only('merge-state-trigger', view(mergeStateStatus='UNSTABLE', statusCheckRollup=GREEN + [run_]), status='retry')
+        nameless = {'__typename': 'CheckRun', 'name': 'review', 'workflowName': '', 'status': 'QUEUED', 'conclusion': ''}
+        for runs in ([dict(TRIGGER, status='QUEUED', conclusion='')], [dict(TRIGGER, status='IN_PROGRESS', conclusion='')],
+                     # one sample of the scratch repo listed a queued job without its workflow yet, next to a trigger run
+                     [dict(TRIGGER, status='IN_PROGRESS', conclusion=''), nameless]):
+            with self.subTest(runs=runs):
+                self.assert_only('merge-state-trigger', view(mergeStateStatus='UNSTABLE', statusCheckRollup=GREEN + runs), status='retry')
+        # no unfinished trigger run, no retry: the plain merge state. Measured on ds-release-scratch #37 (2026-11-24): UNSTABLE
+        # with an empty rollup (pr-checks held, no trigger run yet). A nameless run alone is not known to be the trigger's.
+        self.assertFalse(auto_finish._trigger_only([]))
+        self.assertEqual(self.codes(view(mergeStateStatus='UNSTABLE', statusCheckRollup=[])),
+                         ('not-ready', ['checks-missing', 'checks-missing', 'merge-state']))
+        for rollup in (GREEN, GREEN + [nameless], GREEN + [dict(TRIGGER, status='COMPLETED', conclusion='SUCCESS')]):
+            with self.subTest(rollup=rollup):
+                self.assert_only('merge-state', view(mergeStateStatus='UNSTABLE', statusCheckRollup=rollup))
+                self.assertFalse(auto_finish._trigger_only(rollup))
         # a trigger run that finished and is not a success does not change by itself: no retry (plan 1.4.4 h)
         for conclusion in ('CANCELLED', 'FAILURE', 'TIMED_OUT'):
             with self.subTest(conclusion=conclusion):
@@ -805,7 +815,7 @@ class ReasonCodeTests(unittest.TestCase):
         add({}, [review('alice', commit=OLD)], act)
         add({}, [review('alice')], [push('alice')])
         add({}, [review('ci[bot]', kind='Bot')], act)
-        add({}, [review('alice')], None, [{'sha': '1' * 40, 'author': None, 'committer': None,
+        add({}, [review('alice')], None, [{'sha': HEAD, 'author': None, 'committer': None,
                                            'commit': {'author': {'email': 'x@y'}, 'committer': {'email': 'x@y'}}}])
         add({}, [review('alice')], None, None)
         add({'statusCheckRollup': []}, [review('alice')], act)
@@ -1059,7 +1069,7 @@ class CliTests(unittest.TestCase):
     def test_ready(self):
         r = self.cli(*self.ready_args())
         self.assertEqual((r.returncode, r.stdout), (0, 'ready\napprovers: alice\n'))
-        self.assertIn('auto_finish.py: note: push actors, from the repository activity: resolver', r.stderr)
+        self.assertIn('auto_finish.py: note: last push, from the repository activity, its newest push (none names the head aaaaaaa): resolver', r.stderr)
 
     def test_not_ready_and_retry_exit_0(self):
         r = self.cli(*self.ready_args(activity=False, perms='alice read\n'))

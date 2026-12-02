@@ -102,7 +102,7 @@ class RulesCase(unittest.TestCase):
         return self.fx.show(ref, path) + '\n'
 
     def approve(self, number):
-        review = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': [],
+        review = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': t.REQUIRED_GREEN,
                   'reviews': [{'author': {'login': 'alice'}, 'state': 'APPROVED'}],
                   'commits': [{'authors': [{'login': 'ds-os-release-bot'}]}]}
         write(os.path.join(self.fx.state, f'pr-{number}-review.json'), json.dumps(review))
@@ -790,6 +790,7 @@ PR1, PR2, PR3 = (f'https://github.com/{REPO}/pull/{n}' for n in (1, 2, 3))
 MARK = '<!-- merge-up-bot-finish -->'
 RUN_URL = f'https://github.com/{REPO}/actions/runs/4242'
 TOUCHES = ('pr create', 'pr merge', t.REST_MERGE, 'pr close', 'pr comment', 'pr edit')
+RUNNING = [{'name': 'pr-checks', 'status': 'IN_PROGRESS', 'conclusion': None}]
 
 
 def bot_merge(sha, number=1):
@@ -810,6 +811,11 @@ class BotFinishCase(RulesCase):
 
     def checks(self, rollup, number=1):
         write(os.path.join(self.fx.state, f'pr-{number}-review.json'), json.dumps({'statusCheckRollup': rollup}))
+
+    def pending_then_green(self, number=1):
+        """The first view of the PR has its checks running, the next ones green."""
+        write(os.path.join(self.fx.state, f'pr-{number}-review.json'),
+              json.dumps([{'statusCheckRollup': RUNNING}, {'statusCheckRollup': GREEN}]))
 
     def reviews(self, *reviews, number=1):
         write(os.path.join(self.fx.state, f'pr-{number}-rest-reviews.json'),
@@ -1239,6 +1245,43 @@ JSON
         self.assertEqual(t.unallowed_writes(self.fx.gh_argv()), [])
         self.assertEqual(self.fx.prs()[0]['state'], 'OPEN')
 
+    def test_changes_requested_while_the_checks_are_pending_stops_the_bot_on_that_poll(self):
+        # the Part 2 end-to-end run (ds-release-scratch #37): the stop came only once the checks went green. It
+        # comes on the poll that reads the review, before the checks are green, with the changes-requested message.
+        self.adjacent()
+        self.pending_then_green()
+        reviews = os.path.join(self.fx.state, 'pr-1-rest-reviews.json')
+        self.view_hook(f"""cat > {reviews} <<'JSON'
+[{{"user": {json.dumps(ALICE)}, "state": "CHANGES_REQUESTED"}}]
+JSON
+""")
+        r = self.up(auto=ACT, env={'MERGE_UP_FINISH_WAIT_SECONDS': '60'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.errors(r), [
+            f'::error::merge-up: a person said no to bot-finished PR {PR1} (alice requested changes), so the bot does not merge '
+            f'{self.branch()}. The PR stays open. Once the review is dismissed or its author approves, the next merge-up run of {CHILD} '
+            f'finishes it. Or approve the PR and dispatch release-merge-up.yml on the default branch with child={CHILD} pr=1. '
+            f'A new commit on {CHILD} gets a branch of its own and runs as normal'])
+        self.assertNotIn('required checks green on', r.stdout)
+        self.assertEqual(self.fx.gh_log().count('pr view 1 '), 1)
+        self.assertEqual(self.fx.gh_log().count(f'api --paginate repos/{REPO}/pulls/1/reviews'), 1)
+        self.assertEqual(t.unallowed_writes(self.fx.gh_argv()), [])
+        self.assertEqual((self.fx.prs()[0]['state'], self.parent()), ('OPEN', self.parent_tip))
+
+    def test_reviews_that_cannot_be_read_during_the_wait_stop_the_bot(self):
+        # the existing rule: reviews that cannot be read count as a no, on a poll of the wait as after it
+        self.adjacent()
+        self.pending_then_green()
+        write(os.path.join(self.fx.state, 'fail-reviews'), '')
+        r = self.up(auto=ACT, env={'MERGE_UP_FINISH_WAIT_SECONDS': '60'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len(self.errors(r)), 1)
+        self.assertIn(f'a person said no to bot-finished PR {PR1} (its reviews could not be read (HTTP 502: Bad Gateway))', self.errors(r)[0])
+        self.assertNotIn('required checks green on', r.stdout)
+        self.assertEqual(self.fx.gh_log().count('pr view 1 '), 1)
+        self.assertEqual(t.unallowed_writes(self.fx.gh_argv()), [])
+        self.assertEqual(self.fx.prs()[0]['state'], 'OPEN')
+
     def test_a_pr_a_person_closed_before_the_run_is_a_dead_branch(self):
         self.waiting_pr()
         self.fx.close_pr(1, by=ALICE)
@@ -1540,6 +1583,21 @@ EOF_REVIEWS
         self.assert_open_and_untouched(r, f'a person said no to {PR1}, which this PR supersedes (alice requested changes), read again '
                                           'after the wait', number=2)
         self.assertEqual(self.calls(mark).count(f'api --paginate repos/{REPO}/pulls/1/reviews'), 2)
+        # the same no while PR 2's checks are still pending stops it on that poll, before they are green
+        self.reviews()
+        self.checks(RUNNING, number=2)
+        self.view_hook(f"""set -e
+cat > {self.fx.state}/pr-1-rest-reviews.json <<'EOF_REVIEWS'
+{refused}
+EOF_REVIEWS
+""")
+        mark = self.fx.gh_log()
+        r = self.up(auto=ACT, env={'MERGE_UP_FINISH_WAIT_SECONDS': '2', 'MERGE_UP_FINISH_POLL_SECONDS': '1'})
+        self.assert_open_and_untouched(r, f'a person said no to {PR1}, which this PR supersedes (alice requested changes), read again '
+                                          'during the wait', number=2)
+        self.assertNotIn('required checks green on', r.stdout)
+        self.assertEqual(self.calls(mark).count(f'pr view 2 -R {REPO} --json state,headRefOid,statusCheckRollup'), 1)
+        self.checks(GREEN, number=2)
         # nobody said no: the same read after the wait lets it merge
         self.reviews((ALICE, 'CHANGES_REQUESTED'), (ALICE, 'DISMISSED'))
         r = self.up(auto=ACT)

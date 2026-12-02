@@ -669,16 +669,17 @@ class MergeUpConfigTests(unittest.TestCase):
         self.bad_block('merge_up.never_auto must list .github/workflows/**', never_auto=['.github/workflows/*', '*sudoers*'])
 
     def test_the_shipped_config(self):
-        """This checkout's release/config.json: the Part 1 shipped state (plan section 7)."""
+        """This checkout's release/config.json: the Part 1 shipped state (plan section 7), with
+        rollout step 2's strict on (2026-11-24)."""
         mu = version.merge_up(version.SCRIPT_ROOT)
         # check_sources (ENG-2235): pr-checks only from this repo's PR checks workflow; wait_minutes
         # (ENG-2235, 2c): a bot finish waits at most 25 minutes for it (pr-checks.yml's job times out at
         # 20; 3 of 40 sensor-portal pr-checks runs took over 15 minutes, the longest 19.9)
-        self.assertEqual(mu, {'finish': {'strict': False, 'required_checks': ['pr-checks'],
+        self.assertEqual(mu, {'finish': {'strict': True, 'required_checks': ['pr-checks'],
                                          'check_sources': {'pr-checks': {'workflow': '.github/workflows/pr-checks.yml'}},
                                          'wait_minutes': 25},
                               'never_auto': ['.github/workflows/**', '*sudoers*']})
-        self.assertIs(mu['finish']['strict'], False)
+        self.assertIs(mu['finish']['strict'], True)
         with open(os.path.join(version.SCRIPT_ROOT, 'release/config.json')) as f:
             raw = json.load(f)['merge_up']
         self.assertEqual(raw, mu, 'the shipped block spells out every key (no reliance on a default)')

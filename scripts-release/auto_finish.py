@@ -200,7 +200,7 @@ def code_of(reason):
         return 'activity-unreadable'
     if reason.startswith('strict: commit ') and 'maps to no GitHub account' in reason:
         return 'unknown-author'
-    if reason.startswith('strict: ') and ' approved but also pushed to the branch' in reason:
+    if reason.startswith('strict: ') and ' approved but made the last push to the branch' in reason:
         return 'approver-pushed'
     if reason.startswith('strict: ') and ', not the PR head ' in reason:
         return 'stale-approval'
@@ -215,21 +215,26 @@ def code_of(reason):
 
 
 def _trigger_only(rollup):
-    """True when every check of the rollup that is not fine is a run of the review trigger that
-    has not finished, or an unfinished run GitHub has not named a workflow for yet: the merge
-    state GitHub reads as UNSTABLE then turns CLEAN within seconds. A trigger run that finished
-    and is not a success (cancelled, failed) does not change by itself, so it is no retry."""
+    """True when at least one run of the review trigger is in the rollup and has not finished,
+    and every other check that is not fine is an unfinished run GitHub has not named a workflow
+    for yet: the merge state GitHub reads as UNSTABLE then turns CLEAN within seconds. A trigger
+    run that finished and is not a success (cancelled, failed) does not change by itself, so it
+    is no retry. Nor is a rollup with no unfinished trigger run, an empty one included: UNSTABLE
+    with an empty rollup was measured on ds-release-scratch #37 (2026-11-24, its pr-checks run
+    held, no trigger run yet), and nothing there settles within seconds."""
+    trigger = False
     for c in latest_runs(rollup):
         done = c.get('conclusion') in FINE or c.get('state') == 'SUCCESS'
         if done:
             continue
         unfinished = (c.get('status') or '').upper() not in ('', 'COMPLETED') and not c.get('conclusion')
         if c.get('workflowName') == REVIEW_TRIGGER and unfinished:
+            trigger = True
             continue
         if not c.get('workflowName') and unfinished and 'context' not in c:
             continue
         return False
-    return True
+    return trigger
 
 
 def last_marker(body):
@@ -268,7 +273,7 @@ def ready(view, reviews, required, release_app, activity=None, permissions=None,
     A PR is ready when all of these hold:
       it is open, not a draft, and no person's latest review requests changes;
       pr_check passes with strict on, whatever the configuration says: the approval is on the
-        head, by a person who did not push, every required check is green and none failed;
+        head, by a person who did not make the last push, every required check is green and none failed;
       every required check comes from its source (check_sources: sources, the PR's head branch
         head_ref, its number (the view's), its base and repo (owner/name), and the check runs,
         Actions runs and jobs of the head; None for a read that failed, which is

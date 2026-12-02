@@ -437,12 +437,14 @@ def main(argv):
         return 0
     m = re.fullmatch(r'repos/(.+)/commits/([0-9a-f]{40})', path) if api else None
     if m and method == 'GET':
-        # one commit; logins.json maps an email to [login, type], an email not in it has no account
+        # one commit; logins.json maps an email to [login, type], an email not in it has no account.
+        # Without the file, t@x (every commit a test makes as a person) is the account resolver,
+        # as a person's commits on GitHub belong to their account
         if os.path.exists(os.path.join(STATE, 'fail-commits')):
             print('HTTP 502: Bad Gateway', file=sys.stderr)
             return 1
         path = os.path.join(STATE, 'logins.json')
-        logins = json.load(open(path)) if os.path.exists(path) else {}
+        logins = json.load(open(path)) if os.path.exists(path) else {'t@x': ['resolver', 'User']}
         an, ae, cn, ce = subprocess.check_output(['git', '-C', REPOS[m.group(1)], 'show', '-s', '--format=%an%n%ae%n%cn%n%ce', m.group(2)], text=True).splitlines()[:4]
         user = lambda email: {'login': logins[email][0], 'type': logins[email][1]} if email in logins else None
         print(json.dumps({'sha': m.group(2), 'author': user(ae), 'committer': user(ce),
@@ -778,10 +780,20 @@ def write_root(d, config=CONFIG, matrix=MATRIX, versions=('ds',)):
     write(os.path.join(d, ENV_FILE), 'DS_TEGRA_DISTRO_REF=main\n')
 
 
+# What GitHub reports on the head of a PR whose checks passed: the check
+# merge_up.finish.required_checks names (release/config.json), successful. Every helper that
+# writes a ready PR (approved, clean) uses it, since a strict finish refuses a missing check.
+REQUIRED_GREEN = [{'name': 'pr-checks', 'conclusion': 'SUCCESS'}]
+
+
 class Fixture:
     """A bare origin, the working clone the scripts run in, the stub gh and the script environment."""
 
     def __init__(self):
+        # run.sh: pr-checks sets DS_SCRIPT_TESTS=skip when a pull request touches nothing the
+        # release scripts read, and every test that runs them against a fixture skips
+        if os.environ.get('DS_SCRIPT_TESTS') == 'skip':
+            raise unittest.SkipTest('DS_SCRIPT_TESTS=skip: this change touches nothing the release scripts read')
         self.top = tempfile.mkdtemp(prefix='release-git-')
         self.bare = os.path.join(self.top, 'origin.git')
         self.repo = os.path.join(self.top, 'repo')  # the checkout the scripts run in
@@ -1956,22 +1968,17 @@ class MergeUpTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('not ready to merge', r.stdout)
         self.assertEqual(self.fx.heads()['main'], parent_tip)
-        # approved by the pusher only: refused
-        review = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': [],
-                  'reviews': [{'author': {'login': 'resolver'}, 'state': 'APPROVED'}],
+        # approved but the markers are still in: refused
+        review = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': REQUIRED_GREEN,
+                  'reviews': [{'author': {'login': 'alice'}, 'state': 'APPROVED'}],
                   'commits': [{'authors': [{'login': 'resolver'}]}]}
-        write(os.path.join(self.fx.state, 'pr-1-review.json'), json.dumps(review))
-        r = self.fx.run(MERGE_UP, '--child', '1.x.x', '--pr', '1')
-        self.assertEqual(r.returncode, 1)
-        self.assertIn('other than the last pusher', r.stderr)
-        # approved by someone else but the markers are still in: refused
-        review['reviews'].append({'author': {'login': 'alice'}, 'state': 'APPROVED'})
         write(os.path.join(self.fx.state, 'pr-1-review.json'), json.dumps(review))
         r = self.fx.run(MERGE_UP, '--child', '1.x.x', '--pr', '1')
         self.assertEqual(r.returncode, 1)
         self.assertIn('::error::merge-up: PR ds/repo#1 still has conflict markers in: foo.txt', r.stdout)
         self.assertEqual(self.fx.heads()['main'], parent_tip)
-        # a human resolves on the PR branch: edit the marked file, commit, push
+        # a human (resolver: the stub's account for t@x) resolves on the PR branch: edit the
+        # marked file, commit, push
         git(self.fx.repo, 'fetch', '-q', 'origin')
         git(self.fx.repo, 'checkout', '-q', '-B', branch, f'origin/{branch}')
         write(os.path.join(self.fx.repo, 'foo.txt'), 'both fixes\n')
@@ -1979,6 +1986,16 @@ class MergeUpTests(unittest.TestCase):
         git(self.fx.repo, 'commit', '-q', '-m', 'resolve')
         git(self.fx.repo, 'push', '-q', 'origin', branch)
         pr_head = git(self.fx.repo, 'rev-parse', 'HEAD')
+        # approved by the last pusher only: refused. The shipped merge_up.finish.strict reads who pushed last
+        # (here from the commits above the bot's: the stub has no repository activity)
+        review['reviews'] = [{'author': {'login': 'resolver'}, 'state': 'APPROVED'}]
+        write(os.path.join(self.fx.state, 'pr-1-review.json'), json.dumps(review))
+        r = self.fx.run(MERGE_UP, '--child', '1.x.x', '--pr', '1')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('strict: resolver approved but made the last push to the branch', r.stderr)
+        self.assertEqual(self.fx.heads()['main'], parent_tip)
+        review['reviews'].append({'author': {'login': 'alice'}, 'state': 'APPROVED'})
+        write(os.path.join(self.fx.state, 'pr-1-review.json'), json.dumps(review))
         # resolved and approved: merged, post-check on the new tip
         r = self.fx.run(MERGE_UP, '--child', '1.x.x', '--pr', '1', dry_run='true')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -2012,7 +2029,7 @@ class MergeUpTests(unittest.TestCase):
         return tip
 
     def approve(self, number, pusher='resolver'):
-        review = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': [],
+        review = {'reviewDecision': 'APPROVED', 'mergeStateStatus': 'CLEAN', 'statusCheckRollup': REQUIRED_GREEN,
                   'reviews': [{'author': {'login': 'alice'}, 'state': 'APPROVED'}],
                   'commits': [{'authors': [{'login': pusher}]}]}
         write(os.path.join(self.fx.state, f'pr-{number}-review.json'), json.dumps(review))
@@ -2325,7 +2342,7 @@ class MergeUpSwitchTests(unittest.TestCase):
         self.assertEqual(b['variable'], 'DS_MERGE_UP_AUTOMATION is absent')
         self.assertEqual(b['active rules'], 'none (automation: off, no rule is evaluated)')
         self.assertTrue(b['scripts'].endswith(f'at {self.scripts_sha()}'), b['scripts'])
-        self.assertEqual(b['config'], 'finish.strict=false (release/config.json at that ref)')
+        self.assertEqual(b['config'], 'finish.strict=true (release/config.json at that ref)')
         # the block comes first, before the plan
         self.assertLess(r.stdout.index('== merge-up automation'), r.stdout.index('== merge-up plan'))
         tip = self.fx.heads()['main']

@@ -35,8 +35,8 @@ set -euo pipefail
 #    its last pusher (the reviews are read through the REST API and only
 #    user.type "User" counts: a bot's or an App's approval never finishes a
 #    PR; with merge_up.finish.strict the approval must be on the PR head, by
-#    someone who pushed nothing to the branch according to the repository
-#    activity, and every check of merge_up.finish.required_checks must be
+#    someone other than the last pusher (the repository activity: who pushed
+#    the head), and every check of merge_up.finish.required_checks must be
 #    green on the head), mergeStateStatus CLEAN, no failed check, and no
 #    conflict marker (<<<<<<<, ||||||| or >>>>>>>) left in the files it
 #    changes, no change against its merge base with <parent> to a
@@ -747,6 +747,21 @@ bot_merged_onto() {
   summary "- PR $url was merged onto ${first:0:7} of $PARENT, not onto ${PARENT_TIP:0:7}, the tip its required checks vouched for: $PARENT moved between the last check and the merge"
 }
 
+# bot_no <url> <when>: did a person say no to the bot-finished PR <url> while
+# the bot waits for its checks? Its reviews (bot_changes_requested: a person's
+# changes requested, or reviews that cannot be read, end the run with that
+# message), and a person's no to a PR this one supersedes (reopened and
+# refused, or closed by a person), read again as rules_bot_plan read it
+# before the wait (2c review, nit 2): bot_stop with "<why>, read again <when>".
+# bot_finish asks on every poll of the wait ("during the wait") and once
+# more after the checks are green ("after the wait").
+bot_no() {
+  local url="$1" when="$2" why
+  bot_changes_requested "$url"
+  why=$(bot_siblings_no "$BOT_BRANCH")
+  [ -z "$why" ] || bot_stop "$url" "$why, read again $when"
+}
+
 # bot_finish <url> <bot commit>: wait for the required checks on the bot's
 # commit, each from its source, then merge the PR pinned to that commit. The
 # App bypasses the approval ruleset, so what is read here is the only gate on
@@ -785,17 +800,17 @@ bot_finish() {
       moved) bot_stop "$url" "$reasons" ;;
       closed) bot_closed "$url" "$reasons" ;;
     esac
+    # A person's no stops the bot at once, also while the checks are pending (found in the
+    # Part 2 end-to-end run, ds-release-scratch #37): the same reads as after the wait, on
+    # every poll that does not end it (a green poll gets them right after the loop).
+    bot_no "$url" "during the wait"
     [ "$SECONDS" -lt "$deadline" ] || bot_stop "$url" "the required checks were not green on ${sha:0:7} after ${wait}s ($reasons)"
     sleep "$poll"
   done
   echo "required checks green on ${sha:0:7}: $reasons"
   echo "required checks from their sources on ${sha:0:7}: $sourced"
-  # A review that asks for changes may have come in during the wait.
-  bot_changes_requested "$url"
-  # So may a person's no to a PR this one supersedes (reopened and refused, or closed by a
-  # person): read again as rules_bot_plan read it before the wait (2c review, nit 2).
-  why=$(bot_siblings_no "$BOT_BRANCH")
-  [ -z "$why" ] || bot_stop "$url" "$why, read again after the wait"
+  # A review that asks for changes may have come in after the last poll's read.
+  bot_no "$url" "after the wait"
   # The checks vouch for this commit on top of the parent it was made from.
   now=$(git ls-remote origin "refs/heads/$PARENT" | cut -f1)
   [ "$now" = "$PARENT_TIP" ] || bot_stop "$url" "$PARENT moved from ${PARENT_TIP:0:7} to ${now:0:7} while the checks ran, so the checked commit is no longer up to date with it"
@@ -1377,8 +1392,8 @@ finish_pr() {
     || die "PR $repo#$number: its reviews could not be read ($(head -1 "$TMP/pr-reviews.err")), so nothing shows a person approved it"
   head_sha=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["headRefOid"])' "$TMP/pr.json")
   head_ref=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["headRefName"])' "$TMP/pr.json")
-  # merge_up.finish.strict: the approval is on this head, the approver pushed
-  # nothing to the branch, and every required check is green on the head.
+  # merge_up.finish.strict: the approval is on this head, the approver did not
+  # make the last push, and every required check is green on the head.
   # CONFIG_STRICT is the value read and printed at the top of the run, where a
   # failed read stops it. Reading it again here, inside a test, would let a
   # read that fails pass for "not strict".
@@ -1392,7 +1407,7 @@ finish_pr() {
       # takes them for who pushed.
       echo "auto-finish:        the repository activity of $head_ref could not be read ($(head -1 "$TMP/pr-activity.err")); an auto-finish never falls back to the commits"
     else
-      echo "strict finish:      the repository activity of $head_ref could not be read ($(head -1 "$TMP/pr-activity.err")); falling back to the authors and committers of the commits above the bot's commit"
+      echo "strict finish:      the repository activity of $head_ref could not be read ($(head -1 "$TMP/pr-activity.err")); falling back to the author and committer of the head commit"
       if strict_commits "$repo" "$head_ref" "$head_sha" > "$TMP/pr-above.json"; then
         strict+=(--commits "$TMP/pr-above.json")
       fi
@@ -1628,7 +1643,7 @@ auto_recheck() {
 # warning: the merge already happened.
 auto_merged_comment() {
   local body
-  body="Merged by release-merge-up, started by release-auto-finish.yml: ${AUTO_APPROVERS:-a person} approved ${PR_MERGED_HEAD:0:7} after the last push to the branch without pushing to it, and the required checks are green on it. Run: $RUN_URL"
+  body="Merged by release-merge-up, started by release-auto-finish.yml: ${AUTO_APPROVERS:-a person} approved ${PR_MERGED_HEAD:0:7} after the last push to the branch, which they did not make, and the required checks are green on it. Run: $RUN_URL"
   body="$body"$'\n\n'"$(python3 "$SCRIPTS/auto_finish.py" marker merged "$PR_MERGED_HEAD")"
   if gh pr comment "$number" -R "$repo" --body "$body" >/dev/null 2>"$TMP/auto-comment.err"; then
     echo "auto-finish:        commented on PR $repo#$number with the approver and the head"
