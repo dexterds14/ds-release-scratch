@@ -2,5 +2,5 @@ one
 two (7.x.x)
 three (7.3.x)
 four (7.x.x)
-five
-six
+five (7.3.x)
+six (7.3.x S8)
