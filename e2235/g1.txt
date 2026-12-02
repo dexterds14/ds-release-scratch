@@ -8,7 +8,7 @@ line 07 of g1
 line 08 of g1
 line 09 of g1
 line 10 of g1
-line 11 of g1
+line 11 of g1 (7.1.x S2)
 line 12 of g1
 line 13 of g1
 line 14 of g1
