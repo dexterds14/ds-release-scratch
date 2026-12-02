@@ -30,7 +30,7 @@
           "workflow": ".github/workflows/pr-checks.yml"
         }
       },
-      "wait_minutes": 25
+      "wait_minutes": 2
     },
     "never_auto": [
       ".github/workflows/**",
