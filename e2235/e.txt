@@ -3,4 +3,4 @@ two
 three (7.3.x)
 four
 five (7.3.x)
-six
+six (7.3.x S8)
