@@ -1,0 +1,86 @@
+# Spike S2 for the soak plan (Linear ENG-2619, item 0f): does a job longer than 24 h on a self-hosted
+# runner still stream its log, upload an artifact, call the API with its token, and finish, so that a
+# downstream job sees its result and outputs? GitHub refreshes a job's GITHUB_TOKEN for 24 h at most.
+#
+# Runs only on the temporary runner registered for this spike (label s2-spike, no default labels).
+# Started by a push to the branch spike/s2 (26 h), which keeps it off main and its PR ruleset.
+name: Spike S2 long job
+
+on:
+  push:
+    branches: [spike/s2]
+
+env:
+  HOURS: "26"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  long:
+    runs-on: [s2-spike]
+    timeout-minutes: 1800   # 30 h
+    outputs:
+      finished_at: ${{ steps.end.outputs.finished_at }}
+      api_after: ${{ steps.api.outputs.status }}
+    steps:
+      - name: Record the start and the token's first API call
+        run: |
+          date -u +%Y-%m-%dT%H:%M:%SZ | tee start.txt
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY")
+          echo "API with GITHUB_TOKEN at start: HTTP $code"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Run for the requested hours, logging every 10 minutes
+        run: |
+          end=$(( $(date +%s) + $HOURS * 3600 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            echo "alive $(date -u +%Y-%m-%dT%H:%M:%SZ), $(( (end - $(date +%s)) / 60 )) min left"
+            sleep 600
+          done
+
+      - name: Call the API with the job's token after the long step
+        id: api
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY")
+          echo "API with GITHUB_TOKEN after $HOURS h: HTTP $code"
+          echo "status=$code" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Write the evidence file
+        id: end
+        run: |
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          printf 'start %s\nend %s\napi_after %s\n' "$(cat start.txt)" "$now" "${{ steps.api.outputs.status }}" > s2-evidence.txt
+          echo "finished_at=$now" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Spike S2"
+            echo
+            echo '```'
+            cat s2-evidence.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the evidence after the long step
+        uses: actions/upload-artifact@v4
+        with:
+          name: s2-evidence
+          path: s2-evidence.txt
+          retention-days: 7
+
+  after:
+    needs: long
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the long job's result and outputs
+        run: |
+          echo "long job result: ${{ needs.long.result }}"
+          echo "finished_at: ${{ needs.long.outputs.finished_at }}"
+          echo "api_after: ${{ needs.long.outputs.api_after }}"
